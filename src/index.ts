@@ -4,6 +4,9 @@ interface Env {
   ALLOWED_ORIGINS?: string;
   ADMIN_API_TOKEN?: string;
   USAGE_INGEST_TOKEN?: string;
+  RATE_LIMIT?: KVNamespace;
+  BOT_STATE?: KVNamespace;
+  NODE_HOST_ALLOWLIST?: string;
 }
 
 const JSON_HEADERS = { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" };
@@ -84,49 +87,65 @@ async function health(env: Env): Promise<Response> {
   }
 }
 
+async function probeNodes(env: Env): Promise<void> {
+  const db = dbUnavailable(env);
+  if (db) return;
+  const allowedHosts = new Set((env.NODE_HOST_ALLOWLIST || "").split(",").map((host) => host.trim().toLowerCase()).filter(Boolean));
+  const result = await env.DB!.prepare(
+    "SELECT id, endpoint, health_path, enabled FROM nodes ORDER BY name LIMIT 40"
+  ).all<Record<string, unknown>>();
+  const nodes = result.results || [];
+  for (let offset = 0; offset < nodes.length; offset += 5) {
+    const batch = nodes.slice(offset, offset + 5);
+    await Promise.all(batch.map(async (node) => {
+      const now = new Date().toISOString();
+      if (node.enabled !== 1) {
+        await env.DB!.prepare("UPDATE nodes SET status = 'disabled', last_check_at = ?, last_latency_ms = NULL, updated_at = ? WHERE id = ?")
+          .bind(now, now, node.id).run();
+        return;
+      }
+      try {
+        const base = new URL(String(node.endpoint));
+        if (base.protocol !== "https:" || !allowedHosts.has(base.hostname.toLowerCase())) {
+          throw new Error("NODE_HOST_NOT_ALLOWLISTED");
+        }
+        const target = new URL(String(node.health_path || "/health"), base);
+        if (target.origin !== base.origin) throw new Error("CROSS_ORIGIN_HEALTH_PATH");
+        const started = Date.now();
+        const response = await fetch(target.toString(), {
+          method: "GET",
+          headers: { "accept": "application/json" },
+          signal: AbortSignal.timeout(3000),
+          redirect: "error"
+        });
+        const latency = Date.now() - started;
+        const status = response.ok ? "online" : "degraded";
+        await env.DB!.prepare(
+          "UPDATE nodes SET status = ?, last_check_at = ?, last_latency_ms = ?, last_error = ?, updated_at = ? WHERE id = ?"
+        ).bind(status, now, latency, response.ok ? null : "HEALTH_HTTP_" + response.status, now, node.id).run();
+        try { await response.body?.cancel(); } catch {}
+      } catch (error) {
+        const reason = error instanceof Error ? error.message.slice(0, 100) : "HEALTH_CHECK_FAILED";
+        await env.DB!.prepare(
+          "UPDATE nodes SET status = 'offline', last_check_at = ?, last_latency_ms = NULL, last_error = ?, updated_at = ? WHERE id = ?"
+        ).bind(now, reason, now, node.id).run();
+      }
+    }));
+  }
+}
+
 async function radar(env: Env): Promise<Response> {
   const db = dbUnavailable(env);
   if (db) return db;
   try {
     const result = await env.DB!.prepare(
-      "SELECT id, name, region, endpoint, health_path, enabled, status, last_check_at, last_latency_ms, last_error FROM nodes ORDER BY name LIMIT 40"
+      "SELECT id, name, region, enabled, status, last_check_at, last_latency_ms FROM nodes ORDER BY name LIMIT 40"
     ).all<Record<string, unknown>>();
-    const nodes = result.results || [];
-    const checks = await Promise.all(nodes.map(async (node) => {
-      const started = Date.now();
-      if (node.enabled !== 1) return { ...node, live_status: "disabled", measured_latency_ms: null };
-      try {
-        const base = new URL(String(node.endpoint));
-        if (base.protocol !== "https:" && !(env.APP_ENV === "development" && base.hostname === "localhost")) {
-          throw new Error("HTTPS_REQUIRED");
-        }
-        const target = new URL(String(node.health_path || "/health"), base);
-        const response = await fetch(target.toString(), {
-          method: "GET",
-          headers: { "accept": "application/json" },
-          signal: AbortSignal.timeout(3500),
-          redirect: "error"
-        });
-        const latency = Date.now() - started;
-        const liveStatus = response.ok ? "online" : "degraded";
-        await env.DB!.prepare(
-          "UPDATE nodes SET status = ?, last_check_at = ?, last_latency_ms = ?, last_error = ?, updated_at = ? WHERE id = ?"
-        ).bind(liveStatus, new Date().toISOString(), latency, response.ok ? null : "HEALTH_HTTP_" + response.status, new Date().toISOString(), node.id).run();
-        return { id: node.id, name: node.name, region: node.region, enabled: true, live_status: liveStatus, measured_latency_ms: latency };
-      } catch (error) {
-        const message = error instanceof Error ? error.message.slice(0, 120) : "HEALTH_CHECK_FAILED";
-        await env.DB!.prepare(
-          "UPDATE nodes SET status = 'offline', last_check_at = ?, last_latency_ms = NULL, last_error = ?, updated_at = ? WHERE id = ?"
-        ).bind(new Date().toISOString(), message, new Date().toISOString(), node.id).run();
-        return { id: node.id, name: node.name, region: node.region, enabled: true, live_status: "offline", measured_latency_ms: null };
-      }
-    }));
-    return json({ ok: true, checked_at: new Date().toISOString(), total: checks.length, nodes: checks });
+    return json({ ok: true, checked_at: new Date().toISOString(), total: result.results?.length || 0, nodes: result.results || [] });
   } catch {
     return json({ ok: false, error: "RADAR_QUERY_FAILED" }, 503);
   }
 }
-
 
 async function upsertNode(request: Request, env: Env): Promise<Response> {
   if (!authorized(request, env.ADMIN_API_TOKEN)) return json({ ok: false, error: "UNAUTHORIZED" }, 401);
@@ -219,16 +238,26 @@ async function ingestUsage(request: Request, env: Env): Promise<Response> {
       "INSERT OR IGNORE INTO usage_events (id, subscription_id, node_id, upload_bytes, download_bytes, source_event_id, occurred_at) VALUES (?, ?, ?, ?, ?, ?, ?)"
     ).bind(crypto.randomUUID(), subscriptionId, nodeId, upload, download, eventId, occurredAt).run();
     const totals = await env.DB!.prepare(
-      "SELECT COALESCE(SUM(upload_bytes + download_bytes), 0) AS total, MAX(occurred_at) AS latest FROM usage_events WHERE subscription_id = ?"
-    ).bind(subscriptionId).first<{ total: number; latest: string | null }>();
-    if (!totals) return json({ ok: false, error: "USAGE_AGGREGATION_FAILED" }, 503);
-    await env.DB!.prepare(
-      "UPDATE subscriptions SET used_bytes = ?, last_usage_at = ?, updated_at = ? WHERE id = ?"
-    ).bind(Number(totals.total), totals.latest, new Date().toISOString(), subscriptionId).run();
-    return json({ ok: true, usage_bytes: Number(totals.total), last_usage_at: totals.latest });
+      "SELECT used_bytes, last_usage_at FROM subscriptions WHERE id = ? LIMIT 1"
+    ).bind(subscriptionId).first<{ used_bytes: number; last_usage_at: string | null }>();
+    if (!totals) return json({ ok: false, error: "SUBSCRIPTION_NOT_FOUND" }, 404);
+    return json({ ok: true, usage_bytes: Number(totals.used_bytes || 0), last_usage_at: totals.last_usage_at });
   } catch {
     return json({ ok: false, error: "USAGE_INGEST_FAILED" }, 503);
   }
+}
+
+async function enforceRateLimit(request: Request, env: Env, bucket: string, limit: number, windowSeconds: number): Promise<Response | null> {
+  if (!env.RATE_LIMIT) return json({ ok: false, error: "RATE_LIMIT_NOT_CONFIGURED" }, 503);
+  const ip = request.headers.get("CF-Connecting-IP") || "unknown";
+  const window = Math.floor(Date.now() / (windowSeconds * 1000));
+  const key = `rl:${bucket}:${ip}:${window}`;
+  const current = Number(await env.RATE_LIMIT.get(key) || "0");
+  if (current >= limit) {
+    return json({ ok: false, error: "RATE_LIMITED", retry_after: windowSeconds - Math.floor((Date.now() / 1000) % windowSeconds) }, 429, { "retry-after": String(windowSeconds - Math.floor((Date.now() / 1000) % windowSeconds)) });
+  }
+  await env.RATE_LIMIT.put(key, String(current + 1), { expirationTtl: windowSeconds + 5 });
+  return null;
 }
 
 async function handle(request: Request, env: Env): Promise<Response> {
@@ -246,15 +275,13 @@ async function handle(request: Request, env: Env): Promise<Response> {
   if (path === "/api/v1/radar" && request.method === "GET") return radar(env);
   if (path === "/api/v1/admin/nodes" && request.method === "POST") return upsertNode(request, env);
   if (path === "/api/v1/usage/report" && request.method === "POST") return ingestUsage(request, env);
+  if (path === "/api/v1/configs/create" && request.method === "POST") {
+    const limited = await enforceRateLimit(request, env, "config-create", 5, 60);
+    if (limited) return limited;
+    return json({ ok: false, error: "ENGINE_NOT_CONNECTED", message: "No real VPN node/provisioner is configured. No fake configuration was generated." }, 503);
+  }
   const match = path.match(/^\/api\/v1\/subscriptions\/([A-Za-z0-9_-]+)$/);
   if (match && request.method === "GET") return subscription(request, env, match[1]);
-  if (path === "/api/v1/configs/create" && request.method === "POST") {
-    return json({
-      ok: false,
-      error: "ENGINE_NOT_CONNECTED",
-      message: "No real VPN node/provisioner is configured. No fake configuration was generated."
-    }, 503);
-  }
   return json({ ok: false, error: "NOT_FOUND" }, 404);
 }
 
@@ -267,12 +294,21 @@ export default {
       headers.set("x-content-type-options", "nosniff");
       headers.set("referrer-policy", "no-referrer");
       headers.set("x-frame-options", "DENY");
+      headers.set("content-security-policy", "default-src 'none'; frame-ancestors 'none'");
       return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
     } catch (error) {
-      // Keep every request failure inside a controlled response to prevent uncaught 1101 exceptions.
       const incident = crypto.randomUUID();
       console.error("ZERYNX_REQUEST_FAILURE", { incident, message: error instanceof Error ? error.message : "unknown" });
       return json({ ok: false, error: "INTERNAL_ERROR", incident }, 500, corsHeaders(request, env));
     }
+  },
+  async scheduled(_controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
+    ctx.waitUntil((async () => {
+      try {
+        await probeNodes(env);
+      } catch (error) {
+        console.error("ZERYNX_RADAR_CRON_FAILURE", { message: error instanceof Error ? error.message : "unknown" });
+      }
+    })());
   }
 };
