@@ -26,3 +26,10 @@ test("deploy workflow runs typecheck, migrations and deployment in order", async
   const deploy = workflow.indexOf("wrangler deploy");
   assert.ok(typecheck >= 0 && provision > typecheck && migrate > provision && deploy > migrate);
 });
+
+test("usage delete trigger subtracts the deleted event's OLD byte counters", async () => {
+  const migration = await readFile(new URL("../migrations/0002_usage_counter_triggers.sql", import.meta.url), "utf8");
+  const deleteTrigger = migration.split("CREATE TRIGGER IF NOT EXISTS trg_usage_event_delete")[1] || "";
+  assert.match(deleteTrigger, /used_bytes\s*=\s*MAX\(0,\s*used_bytes\s*-\s*OLD\.upload_bytes\s*-\s*OLD\.download_bytes\)/);
+  assert.doesNotMatch(deleteTrigger, /NEW\.(upload_bytes|download_bytes)/);
+});
