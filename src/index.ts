@@ -233,7 +233,7 @@ async function ingestUsage(request: Request, env: Env): Promise<Response> {
   if (!authorized(request, env.USAGE_INGEST_TOKEN)) return json({ ok: false, error: "UNAUTHORIZED" }, 401);
   const db = dbUnavailable(env);
   if (db) return db;
-  const body = await readJson(request);
+  const body = await readJson(request, env);
   if (!body) return json({ ok: false, error: "INVALID_JSON_OR_BODY_TOO_LARGE" }, 400);
   const subscriptionId = typeof body.subscription_id === "string" ? body.subscription_id : "";
   const eventId = typeof body.event_id === "string" ? body.event_id : "";
