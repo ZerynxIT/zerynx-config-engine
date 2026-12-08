@@ -61,6 +61,7 @@ This reduces application-level causes; it cannot guarantee that Cloudflare's run
 | GET | `/` | Basic Worker response |
 | GET | `/api/v1/health` | Worker + D1 health |
 | GET | `/api/v1/radar` | Probe configured node health endpoints |
+| POST | `/api/v1/admin/nodes` | Authenticated node-pool upsert/disable |
 | GET | `/api/v1/subscriptions/{token}` | Subscription state, expiry and usage |
 | POST | `/api/v1/usage/report` | Authenticated node usage event |
 | POST | `/api/v1/configs/create` | Deliberately disabled until a real provisioner is integrated |
@@ -70,7 +71,7 @@ This reduces application-level causes; it cannot guarantee that Cloudflare's run
 1. Create a D1 database named `zerynx-config-engine`.
 2. Replace `REPLACE_WITH_D1_DATABASE_ID` in `wrangler.toml` with the actual D1 database ID.
 3. Add the Worker secret `USAGE_INGEST_TOKEN` only after a trusted node telemetry agent exists.
-4. Add `ADMIN_API_TOKEN` before enabling future admin routes.
+4. Set `ADMIN_API_TOKEN` as a Worker secret to manage nodes through the protected admin endpoint.
 5. Keep `ALLOWED_ORIGINS` limited to the exact production frontend origin(s).
 6. Apply migrations with `npm run db:remote`.
 7. Deploy with `npm run deploy`.
