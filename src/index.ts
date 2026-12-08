@@ -1,0 +1,242 @@
+interface Env {
+  DB?: D1Database;
+  APP_ENV?: string;
+  ALLOWED_ORIGINS?: string;
+  ADMIN_API_TOKEN?: string;
+  USAGE_INGEST_TOKEN?: string;
+}
+
+const JSON_HEADERS = { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" };
+const MAX_BODY_BYTES = 16_384;
+
+function json(data: unknown, status = 200, extra: Record<string, string> = {}): Response {
+  return new Response(JSON.stringify(data), { status, headers: { ...JSON_HEADERS, ...extra } });
+}
+
+function getAllowedOrigins(env: Env): string[] {
+  return (env.ALLOWED_ORIGINS || "https://zerynxit.github.io")
+    .split(",").map((value) => value.trim()).filter(Boolean);
+}
+
+function corsHeaders(request: Request, env: Env): Record<string, string> {
+  const origin = request.headers.get("Origin") || "";
+  const allowed = getAllowedOrigins(env);
+  if (!origin || !allowed.includes(origin)) return { "Vary": "Origin" };
+  return {
+    "Access-Control-Allow-Origin": origin,
+    "Access-Control-Allow-Methods": "GET,POST,OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type,Authorization",
+    "Access-Control-Max-Age": "86400",
+    "Vary": "Origin"
+  };
+}
+
+function constantTimeEqual(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
+function authorized(request: Request, secret: string | undefined): boolean {
+  if (!secret) return false;
+  const header = request.headers.get("Authorization") || "";
+  const supplied = header.startsWith("Bearer ") ? header.slice(7) : "";
+  return constantTimeEqual(supplied, secret);
+}
+
+async function sha256(value: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
+  return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+async function readJson(request: Request): Promise<Record<string, unknown> | null> {
+  const length = Number(request.headers.get("Content-Length") || 0);
+  if (length > MAX_BODY_BYTES) return null;
+  const text = await request.text();
+  if (new TextEncoder().encode(text).byteLength > MAX_BODY_BYTES) return null;
+  try {
+    const value: unknown = JSON.parse(text);
+    return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
+  } catch {
+    return null;
+  }
+}
+
+function dbUnavailable(env: Env): Response | null {
+  return env.DB ? null : json({ ok: false, error: "DATABASE_NOT_CONFIGURED" }, 503);
+}
+
+async function health(env: Env): Promise<Response> {
+  const db = dbUnavailable(env);
+  if (db) return db;
+  try {
+    await env.DB!.prepare("SELECT 1 AS ok").first();
+    return json({
+      ok: true,
+      service: "ZERYNX Config Engine",
+      status: "operational",
+      database: "connected",
+      timestamp: new Date().toISOString()
+    });
+  } catch {
+    return json({ ok: false, service: "ZERYNX Config Engine", database: "unavailable" }, 503);
+  }
+}
+
+async function radar(env: Env): Promise<Response> {
+  const db = dbUnavailable(env);
+  if (db) return db;
+  try {
+    const result = await env.DB!.prepare(
+      "SELECT id, name, region, endpoint, health_path, enabled, status, last_check_at, last_latency_ms, last_error FROM nodes ORDER BY name LIMIT 40"
+    ).all<Record<string, unknown>>();
+    const nodes = result.results || [];
+    const checks = await Promise.all(nodes.map(async (node) => {
+      const started = Date.now();
+      if (node.enabled !== 1) return { ...node, live_status: "disabled", measured_latency_ms: null };
+      try {
+        const base = new URL(String(node.endpoint));
+        if (base.protocol !== "https:" && !(env.APP_ENV === "development" && base.hostname === "localhost")) {
+          throw new Error("HTTPS_REQUIRED");
+        }
+        const target = new URL(String(node.health_path || "/health"), base);
+        const response = await fetch(target.toString(), {
+          method: "GET",
+          headers: { "accept": "application/json" },
+          signal: AbortSignal.timeout(3500),
+          redirect: "error"
+        });
+        const latency = Date.now() - started;
+        const liveStatus = response.ok ? "online" : "degraded";
+        await env.DB!.prepare(
+          "UPDATE nodes SET status = ?, last_check_at = ?, last_latency_ms = ?, last_error = ?, updated_at = ? WHERE id = ?"
+        ).bind(liveStatus, new Date().toISOString(), latency, response.ok ? null : "HEALTH_HTTP_" + response.status, new Date().toISOString(), node.id).run();
+        return { id: node.id, name: node.name, region: node.region, enabled: true, live_status: liveStatus, measured_latency_ms: latency };
+      } catch (error) {
+        const message = error instanceof Error ? error.message.slice(0, 120) : "HEALTH_CHECK_FAILED";
+        await env.DB!.prepare(
+          "UPDATE nodes SET status = 'offline', last_check_at = ?, last_latency_ms = NULL, last_error = ?, updated_at = ? WHERE id = ?"
+        ).bind(new Date().toISOString(), message, new Date().toISOString(), node.id).run();
+        return { id: node.id, name: node.name, region: node.region, enabled: true, live_status: "offline", measured_latency_ms: null };
+      }
+    }));
+    return json({ ok: true, checked_at: new Date().toISOString(), total: checks.length, nodes: checks });
+  } catch {
+    return json({ ok: false, error: "RADAR_QUERY_FAILED" }, 503);
+  }
+}
+
+async function subscription(request: Request, env: Env, token: string): Promise<Response> {
+  const db = dbUnavailable(env);
+  if (db) return db;
+  if (!/^[A-Za-z0-9_-]{24,160}$/.test(token)) return json({ ok: false, error: "NOT_FOUND" }, 404);
+  try {
+    const tokenHash = await sha256(token);
+    const row = await env.DB!.prepare(
+      "SELECT s.id, s.status, s.expires_at, s.quota_bytes, s.used_bytes, s.last_usage_at, n.name AS node_name FROM subscriptions s LEFT JOIN nodes n ON n.id = s.node_id WHERE s.token_hash = ? LIMIT 1"
+    ).bind(tokenHash).first<Record<string, unknown>>();
+    if (!row) return json({ ok: false, error: "NOT_FOUND" }, 404);
+    const expired = Date.parse(String(row.expires_at)) <= Date.now();
+    const status = expired && row.status === "active" ? "expired" : row.status;
+    if (status !== row.status) {
+      await env.DB!.prepare("UPDATE subscriptions SET status = 'expired', updated_at = ? WHERE id = ?")
+        .bind(new Date().toISOString(), row.id).run();
+    }
+    const used = Number(row.used_bytes || 0);
+    const quota = row.quota_bytes === null ? null : Number(row.quota_bytes);
+    return json({
+      ok: true,
+      subscription: {
+        status,
+        expires_at: row.expires_at,
+        seconds_remaining: Math.max(0, Math.floor((Date.parse(String(row.expires_at)) - Date.now()) / 1000)),
+        usage_bytes: used,
+        quota_bytes: quota,
+        remaining_bytes: quota === null ? null : Math.max(0, quota - used),
+        usage_percent: quota && quota > 0 ? Math.min(100, Math.round((used / quota) * 10000) / 100) : null,
+        last_usage_at: row.last_usage_at,
+        node: row.node_name
+      }
+    });
+  } catch {
+    return json({ ok: false, error: "SUBSCRIPTION_LOOKUP_FAILED" }, 503);
+  }
+}
+
+async function ingestUsage(request: Request, env: Env): Promise<Response> {
+  if (!authorized(request, env.USAGE_INGEST_TOKEN)) return json({ ok: false, error: "UNAUTHORIZED" }, 401);
+  const db = dbUnavailable(env);
+  if (db) return db;
+  const body = await readJson(request);
+  if (!body) return json({ ok: false, error: "INVALID_JSON_OR_BODY_TOO_LARGE" }, 400);
+  const subscriptionId = typeof body.subscription_id === "string" ? body.subscription_id : "";
+  const eventId = typeof body.event_id === "string" ? body.event_id : "";
+  const occurredAt = typeof body.occurred_at === "string" ? body.occurred_at : new Date().toISOString();
+  const upload = Number(body.upload_bytes);
+  const download = Number(body.download_bytes);
+  const nodeId = typeof body.node_id === "string" ? body.node_id : null;
+  if (!subscriptionId || !eventId || eventId.length > 160 || !Number.isSafeInteger(upload) || !Number.isSafeInteger(download) || upload < 0 || download < 0) {
+    return json({ ok: false, error: "INVALID_USAGE_EVENT" }, 400);
+  }
+  try {
+    await env.DB!.prepare(
+      "INSERT OR IGNORE INTO usage_events (id, subscription_id, node_id, upload_bytes, download_bytes, source_event_id, occurred_at) VALUES (?, ?, ?, ?, ?, ?, ?)"
+    ).bind(crypto.randomUUID(), subscriptionId, nodeId, upload, download, eventId, occurredAt).run();
+    const totals = await env.DB!.prepare(
+      "SELECT COALESCE(SUM(upload_bytes + download_bytes), 0) AS total, MAX(occurred_at) AS latest FROM usage_events WHERE subscription_id = ?"
+    ).bind(subscriptionId).first<{ total: number; latest: string | null }>();
+    if (!totals) return json({ ok: false, error: "USAGE_AGGREGATION_FAILED" }, 503);
+    await env.DB!.prepare(
+      "UPDATE subscriptions SET used_bytes = ?, last_usage_at = ?, updated_at = ? WHERE id = ?"
+    ).bind(Number(totals.total), totals.latest, new Date().toISOString(), subscriptionId).run();
+    return json({ ok: true, usage_bytes: Number(totals.total), last_usage_at: totals.latest });
+  } catch {
+    return json({ ok: false, error: "USAGE_INGEST_FAILED" }, 503);
+  }
+}
+
+async function handle(request: Request, env: Env): Promise<Response> {
+  const url = new URL(request.url);
+  const path = url.pathname.replace(/\/+$/, "") || "/";
+  if (request.method === "OPTIONS") {
+    const origin = request.headers.get("Origin") || "";
+    if (origin && !getAllowedOrigins(env).includes(origin)) return json({ ok: false, error: "ORIGIN_NOT_ALLOWED" }, 403);
+    return new Response(null, { status: 204, headers: corsHeaders(request, env) });
+  }
+  if (path === "/" && request.method === "GET") {
+    return json({ ok: true, app: "ZERYNX Config Engine", version: "0.1.0", status: "worker-online" });
+  }
+  if (path === "/api/v1/health" && request.method === "GET") return health(env);
+  if (path === "/api/v1/radar" && request.method === "GET") return radar(env);
+  if (path === "/api/v1/usage/report" && request.method === "POST") return ingestUsage(request, env);
+  const match = path.match(/^\/api\/v1\/subscriptions\/([A-Za-z0-9_-]+)$/);
+  if (match && request.method === "GET") return subscription(request, env, match[1]);
+  if (path === "/api/v1/configs/create" && request.method === "POST") {
+    return json({
+      ok: false,
+      error: "ENGINE_NOT_CONNECTED",
+      message: "No real VPN node/provisioner is configured. No fake configuration was generated."
+    }, 503);
+  }
+  return json({ ok: false, error: "NOT_FOUND" }, 404);
+}
+
+export default {
+  async fetch(request: Request, env: Env): Promise<Response> {
+    try {
+      const response = await handle(request, env);
+      const headers = new Headers(response.headers);
+      for (const [key, value] of Object.entries(corsHeaders(request, env))) headers.set(key, value);
+      headers.set("x-content-type-options", "nosniff");
+      headers.set("referrer-policy", "no-referrer");
+      headers.set("x-frame-options", "DENY");
+      return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
+    } catch (error) {
+      // Keep every request failure inside a controlled response to prevent uncaught 1101 exceptions.
+      const incident = crypto.randomUUID();
+      console.error("ZERYNX_REQUEST_FAILURE", { incident, message: error instanceof Error ? error.message : "unknown" });
+      return json({ ok: false, error: "INTERNAL_ERROR", incident }, 500, corsHeaders(request, env));
+    }
+  }
+};
