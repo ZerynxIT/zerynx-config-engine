@@ -2,18 +2,36 @@
 
 Independent Cloudflare Worker API for the ZERYNX public Config Center.
 
-> Important: a Worker can manage requests, subscriptions, health checks and usage accounting. It is not itself a VPN dataplane. A real VPN node/provisioner must be supplied separately and must provide authoritative usage counters. This repository deliberately refuses to return fake VPN configurations.
+This repository contains the Worker control plane, D1 schema, KV namespaces, node radar, subscription metadata and usage accounting. It does **not** pretend that a Worker is a VPN dataplane: a real, authorized VPN node/provisioner must be connected before usable client configurations can be issued.
 
-## Current foundation
+## Deployment automation
 
-- Versioned API under `/api/v1`
-- Global request exception boundary and JSON error responses (helps prevent uncaught exceptions that surface as Worker error 1101)
-- Strict origin allowlist for the public website
-- D1 schema for nodes, subscriptions, config profiles, idempotent usage events and audit events
-- Node radar with bounded health-check timeouts
-- Subscription endpoint with server-calculated expiry countdown and quota remaining
-- Authenticated usage ingestion endpoint; duplicate source event IDs are ignored
-- No secrets or tokens in the browser bundle or repository
+The GitHub Actions workflow provisions resources idempotently, applies D1 migrations, deploys the Worker and then synchronizes optional runtime secrets. The workflow does not commit generated IDs or secret values back into the repository.
+
+### One-time GitHub setup
+
+In **Settings → Secrets and variables → Actions**, add:
+
+| Name | Type | Purpose |
+|---|---|---|
+| `CF_API_TOKEN` | Repository secret | Cloudflare API token used only by the deployment workflow |
+| `CF_ACCOUNT_ID` | Repository variable | Cloudflare account ID |
+| `WORKER_ADMIN_API_TOKEN` | Repository secret | Optional Worker admin API token |
+| `WORKER_USAGE_INGEST_TOKEN` | Repository secret | Optional node telemetry ingestion token |
+
+The Cloudflare token needs only the account-level permissions required to create D1 databases, create KV namespaces, and deploy Workers: D1 Edit, Workers KV Storage Edit, Workers Scripts Edit, plus the account read permission required by Wrangler. Do not use the global Cloudflare API key.
+
+After these one-time values are configured, pushing to `main` or manually running **Actions → ZERYNX Config Engine — Provision, Check & Deploy → Run workflow** will:
+
+1. Check TypeScript and run the repository tests.
+2. Find or create the D1 database `zerynx-config-engine`.
+3. Find or create KV namespaces `zerynx-config-engine-rate-limit` and `zerynx-config-engine-state`.
+4. Generate a temporary `wrangler.toml` with the returned resource IDs and the Worker name `zerynx-config-engine`.
+5. Apply all pending D1 migrations.
+6. Deploy the Worker.
+7. Apply the optional Worker secrets without printing their values.
+
+If the Cloudflare API token or account ID is missing, the workflow stops before provisioning and reports which setting is missing. Resource creation is idempotent: reruns reuse resources with the expected names.
 
 ## Architecture
 
@@ -24,59 +42,60 @@ https://zerynxit.github.io
         v
 Cloudflare Worker: zerynx-config-engine
         |
-        +---- D1: subscriptions, nodes, usage, audit
+        +---- D1: subscriptions, nodes, usage events, audit
         |
-        +---- health checks ----> configured node health endpoints
+        +---- KV: soft abuse throttling and state namespace
+        |
+        +---- scheduled radar (every 5 minutes)
         |
         +---- authenticated usage reports <---- node-side telemetry agent
         |
-        +---- future provisioner adapter ----> separately hosted, permitted VPN engine
+        +---- future provisioner adapter ----> separately hosted permitted VPN engine
 ```
 
-## Error 1101 resilience
-
-Cloudflare documents 1101 as an uncaught JavaScript exception. This Worker:
-- keeps initialization free of network/database work;
-- wraps every request in a final exception boundary;
-- catches database and node-probe failures locally;
-- validates JSON size and input shape before processing;
-- uses bounded node probe timeouts and caps radar results;
-- avoids unbounded loops, recursive Worker calls and large in-memory payloads.
-
-This reduces application-level causes; it cannot guarantee that Cloudflare's runtime, account, bindings or external dependencies will never fail. 1102 is a separate resource-limit error.
-
-## Usage accounting and expiry
-
-- Usage is counted from node-side upload + download byte counters, not guessed from generated config size or Worker request bytes.
-- The node agent must send each accounting event to `POST /api/v1/usage/report` with a unique `event_id`.
-- Duplicate events are ignored by a unique database constraint.
-- `GET /api/v1/subscriptions/{token}` returns used bytes, quota, remaining bytes, percentage and seconds remaining.
-- Expiry is calculated from UTC timestamps on the server.
-- Accuracy depends on the VPN engine's telemetry cadence and counter semantics. Until a real node reports counters, usage is unknown/zero—not a claim of measured traffic.
-
-## API
+## Current API
 
 | Method | Path | Purpose |
 |---|---|---|
 | GET | `/` | Basic Worker response |
-| GET | `/api/v1/health` | Worker + D1 health |
-| GET | `/api/v1/radar` | Probe configured node health endpoints |
-| POST | `/api/v1/admin/nodes` | Authenticated node-pool upsert/disable |
+| GET | `/api/v1/health` | Worker and D1 health |
+| GET | `/api/v1/radar` | Read cached node health results |
+| POST | `/api/v1/admin/nodes` | Authenticated node create/update/disable |
 | GET | `/api/v1/subscriptions/{token}` | Subscription state, expiry and usage |
 | POST | `/api/v1/usage/report` | Authenticated node usage event |
-| POST | `/api/v1/configs/create` | Deliberately disabled until a real provisioner is integrated |
+| POST | `/api/v1/configs/create` | Rate-limited; deliberately fails closed until a real provisioner is connected |
 
-## Cloudflare setup
+All API routes are versioned under `/api/v1`. The public website is the only allowed browser origin by default.
 
-1. Create a D1 database named `zerynx-config-engine`.
-2. Replace `REPLACE_WITH_D1_DATABASE_ID` in `wrangler.toml` with the actual D1 database ID.
-3. Add the Worker secret `USAGE_INGEST_TOKEN` only after a trusted node telemetry agent exists.
-4. Set `ADMIN_API_TOKEN` as a Worker secret to manage nodes through the protected admin endpoint.
-5. Keep `ALLOWED_ORIGINS` limited to the exact production frontend origin(s).
-6. Apply migrations with `npm run db:remote`.
-7. Deploy with `npm run deploy`.
+## Radar and 1101 resilience
 
-Never commit `.dev.vars`, API tokens, private keys, client configs, or provider credentials.
+- Radar probes run on a five-minute Cloudflare Cron Trigger, not on every visitor request.
+- Checks are capped at 40 nodes, run in batches of five, and have a three-second timeout.
+- Node health probes require HTTPS and an explicit `NODE_HOST_ALLOWLIST`; a node cannot make the Worker fetch arbitrary internet or private-network URLs.
+- Public radar reads stored results and cannot trigger probes.
+- Request handling has a final exception boundary and database/network errors are caught locally.
+- JSON request bodies are size-limited; SQL values are parameterized; redirects are rejected for node health probes.
+- Observability is enabled with sampling to limit log volume.
+
+These controls reduce common application-level causes of Error 1101 (uncaught exceptions). They cannot guarantee that Cloudflare runtime, account-level configuration, resource limits or external services will never fail. Error 1102 is a separate resource-limit condition.
+
+## Usage accounting and expiry
+
+- Usage is measured from the VPN node's authoritative upload/download byte counters—not from Worker request sizes or generated config text.
+- Each usage report must have a unique `event_id`; D1 uniqueness prevents duplicate events from being counted twice.
+- D1 triggers update the subscription byte counter in the same database transaction as an accepted usage event.
+- Subscription responses include used bytes, quota, remaining bytes, percentage and seconds remaining.
+- Expiry is calculated server-side from UTC timestamps.
+- Accurate usage requires a trusted node-side telemetry agent. Until it is connected, the system must report no measured traffic rather than invent a number.
+
+The KV limiter is an abuse-control layer, not a mathematically strict global quota: KV is eventually consistent. Strict per-user or per-IP enforcement at high concurrency should be moved to a Durable Object or Cloudflare Rate Limiting rule before opening high-volume public creation.
+
+## Runtime secrets
+
+- `ADMIN_API_TOKEN` protects node administration.
+- `USAGE_INGEST_TOKEN` protects node usage ingestion.
+
+Set them as GitHub repository secrets `WORKER_ADMIN_API_TOKEN` and `WORKER_USAGE_INGEST_TOKEN`; the workflow passes them to Wrangler after deployment. Their values are never stored in source files or printed in logs. Rotate them by updating the GitHub secrets and rerunning deployment.
 
 ## Local development
 
@@ -86,13 +105,8 @@ npm run db:local
 npm run dev
 ```
 
-## Planned next stages
+Local development uses `wrangler.toml`; production deployment uses the generated configuration created by `scripts/provision-cloudflare.mjs`.
 
-1. Authenticated admin node-pool management (create, disable, drain, health policy).
-2. Provisioner adapter contract and integration tests.
-3. Trusted node telemetry agent with replay protection and counter reconciliation.
-4. Subscription creation, secure token issuance, config rotation and revocation.
-5. Admin dashboard and public subscription page integration.
-6. Automated smoke tests, load tests and failure-injection tests.
+## Important production boundary
 
-No production VPN endpoint, node, subscription token, or working traffic quota is provisioned by this starter alone.
+The current repository is a hardened control-plane foundation. It is not yet a production VPN service: no real node, provisioner, client configuration issuer or traffic telemetry agent is connected. The create-config route intentionally refuses to return fake or non-working configurations. Before public launch, integrate a permitted node/provisioner, add strict per-user limits, validate the client protocol output, and run staged load tests at the expected peak concurrency.
