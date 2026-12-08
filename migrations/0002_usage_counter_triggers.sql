@@ -17,7 +17,7 @@ CREATE TRIGGER IF NOT EXISTS trg_usage_event_delete
 AFTER DELETE ON usage_events
 BEGIN
   UPDATE subscriptions
-  SET used_bytes = MAX(0, used_bytes - NEW.upload_bytes - NEW.download_bytes),
+  SET used_bytes = MAX(0, used_bytes - OLD.upload_bytes - OLD.download_bytes),
       updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
   WHERE id = OLD.subscription_id;
 END;
