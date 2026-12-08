@@ -191,7 +191,9 @@ async function subscription(request: Request, env: Env, token: string): Promise<
       "SELECT s.id, s.status, s.expires_at, s.quota_bytes, s.used_bytes, s.last_usage_at, n.name AS node_name FROM subscriptions s LEFT JOIN nodes n ON n.id = s.node_id WHERE s.token_hash = ? LIMIT 1"
     ).bind(tokenHash).first<Record<string, unknown>>();
     if (!row) return json({ ok: false, error: "NOT_FOUND" }, 404);
-    const expired = Date.parse(String(row.expires_at)) <= Date.now();
+    const expiryMs = Date.parse(String(row.expires_at));
+    if (!Number.isFinite(expiryMs)) return json({ ok: false, error: "INVALID_SUBSCRIPTION_EXPIRY" }, 503);
+    const expired = expiryMs <= Date.now();
     const status = expired && row.status === "active" ? "expired" : row.status;
     if (status !== row.status) {
       await env.DB!.prepare("UPDATE subscriptions SET status = 'expired', updated_at = ? WHERE id = ?")
@@ -226,11 +228,15 @@ async function ingestUsage(request: Request, env: Env): Promise<Response> {
   if (!body) return json({ ok: false, error: "INVALID_JSON_OR_BODY_TOO_LARGE" }, 400);
   const subscriptionId = typeof body.subscription_id === "string" ? body.subscription_id : "";
   const eventId = typeof body.event_id === "string" ? body.event_id : "";
-  const occurredAt = typeof body.occurred_at === "string" ? body.occurred_at : new Date().toISOString();
+  const rawOccurredAt = typeof body.occurred_at === "string" ? body.occurred_at : new Date().toISOString();
+  const occurredMs = Date.parse(rawOccurredAt);
+  const occurredAt = Number.isFinite(occurredMs) && occurredMs <= Date.now() + 300_000
+    ? new Date(occurredMs).toISOString()
+    : "";
   const upload = Number(body.upload_bytes);
   const download = Number(body.download_bytes);
   const nodeId = typeof body.node_id === "string" ? body.node_id : null;
-  if (!subscriptionId || !eventId || eventId.length > 160 || !Number.isSafeInteger(upload) || !Number.isSafeInteger(download) || upload < 0 || download < 0) {
+  if (!subscriptionId || subscriptionId.length > 128 || !eventId || eventId.length > 160 || !occurredAt || !Number.isSafeInteger(upload) || !Number.isSafeInteger(download) || upload < 0 || download < 0 || upload + download > Number.MAX_SAFE_INTEGER) {
     return json({ ok: false, error: "INVALID_USAGE_EVENT" }, 400);
   }
   try {
