@@ -127,6 +127,41 @@ async function radar(env: Env): Promise<Response> {
   }
 }
 
+
+async function upsertNode(request: Request, env: Env): Promise<Response> {
+  if (!authorized(request, env.ADMIN_API_TOKEN)) return json({ ok: false, error: "UNAUTHORIZED" }, 401);
+  const db = dbUnavailable(env);
+  if (db) return db;
+  const body = await readJson(request);
+  if (!body) return json({ ok: false, error: "INVALID_JSON_OR_BODY_TOO_LARGE" }, 400);
+  const id = typeof body.id === "string" ? body.id.trim() : "";
+  const name = typeof body.name === "string" ? body.name.trim() : "";
+  const region = typeof body.region === "string" ? body.region.trim() : "unknown";
+  const endpoint = typeof body.endpoint === "string" ? body.endpoint.trim() : "";
+  const healthPath = typeof body.health_path === "string" ? body.health_path.trim() : "/health";
+  const enabled = body.enabled === false ? 0 : 1;
+  if (!/^[A-Za-z0-9_-]{2,64}$/.test(id) || !name || name.length > 80 || region.length > 40 || healthPath.length > 120 || !healthPath.startsWith("/")) {
+    return json({ ok: false, error: "INVALID_NODE_FIELDS" }, 400);
+  }
+  try {
+    const parsed = new URL(endpoint);
+    if (parsed.protocol !== "https:" || parsed.username || parsed.password || parsed.search || parsed.hash) {
+      return json({ ok: false, error: "NODE_ENDPOINT_MUST_BE_HTTPS_ORIGIN" }, 400);
+    }
+    const normalizedEndpoint = parsed.origin;
+    const now = new Date().toISOString();
+    await env.DB!.prepare(
+      "INSERT INTO nodes (id, name, region, endpoint, health_path, enabled, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 'unknown', ?, ?) ON CONFLICT(id) DO UPDATE SET name = excluded.name, region = excluded.region, endpoint = excluded.endpoint, health_path = excluded.health_path, enabled = excluded.enabled, updated_at = excluded.updated_at"
+    ).bind(id, name, region || "unknown", normalizedEndpoint, healthPath, enabled, now, now).run();
+    await env.DB!.prepare(
+      "INSERT INTO audit_events (id, event_type, subject_id, detail_json) VALUES (?, 'node.upsert', ?, ?)"
+    ).bind(crypto.randomUUID(), id, JSON.stringify({ name, region, enabled: Boolean(enabled) })).run();
+    return json({ ok: true, node: { id, name, region, endpoint: normalizedEndpoint, health_path: healthPath, enabled: Boolean(enabled) } }, 201);
+  } catch {
+    return json({ ok: false, error: "NODE_SAVE_FAILED" }, 503);
+  }
+}
+
 async function subscription(request: Request, env: Env, token: string): Promise<Response> {
   const db = dbUnavailable(env);
   if (db) return db;
@@ -209,6 +244,7 @@ async function handle(request: Request, env: Env): Promise<Response> {
   }
   if (path === "/api/v1/health" && request.method === "GET") return health(env);
   if (path === "/api/v1/radar" && request.method === "GET") return radar(env);
+  if (path === "/api/v1/admin/nodes" && request.method === "POST") return upsertNode(request, env);
   if (path === "/api/v1/usage/report" && request.method === "POST") return ingestUsage(request, env);
   const match = path.match(/^\/api\/v1\/subscriptions\/([A-Za-z0-9_-]+)$/);
   if (match && request.method === "GET") return subscription(request, env, match[1]);
