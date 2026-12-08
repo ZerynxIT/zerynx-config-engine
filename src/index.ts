@@ -7,6 +7,9 @@ interface Env {
   RATE_LIMIT?: KVNamespace;
   BOT_STATE?: KVNamespace;
   NODE_HOST_ALLOWLIST?: string;
+  MAX_REQUEST_BODY_BYTES?: string;
+  RADAR_MAX_NODES?: string;
+  RADAR_TIMEOUT_MS?: string;
 }
 
 const JSON_HEADERS = { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" };
@@ -53,11 +56,13 @@ async function sha256(value: string): Promise<string> {
   return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
-async function readJson(request: Request): Promise<Record<string, unknown> | null> {
+async function readJson(request: Request, env: Env): Promise<Record<string, unknown> | null> {
+  const configuredLimit = Number(env.MAX_REQUEST_BODY_BYTES || MAX_BODY_BYTES);
+  const maxBytes = Math.max(1024, Math.min(65_536, Number.isFinite(configuredLimit) ? configuredLimit : MAX_BODY_BYTES));
   const length = Number(request.headers.get("Content-Length") || 0);
-  if (length > MAX_BODY_BYTES) return null;
+  if (length > maxBytes) return null;
   const text = await request.text();
-  if (new TextEncoder().encode(text).byteLength > MAX_BODY_BYTES) return null;
+  if (new TextEncoder().encode(text).byteLength > maxBytes) return null;
   try {
     const value: unknown = JSON.parse(text);
     return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
@@ -91,9 +96,11 @@ async function probeNodes(env: Env): Promise<void> {
   const db = dbUnavailable(env);
   if (db) return;
   const allowedHosts = new Set((env.NODE_HOST_ALLOWLIST || "").split(",").map((host) => host.trim().toLowerCase()).filter(Boolean));
+  const configuredMax = Number(env.RADAR_MAX_NODES || 40);
+  const maxNodes = Math.max(1, Math.min(40, Number.isFinite(configuredMax) ? Math.floor(configuredMax) : 40));
   const result = await env.DB!.prepare(
-    "SELECT id, endpoint, health_path, enabled FROM nodes ORDER BY name LIMIT 40"
-  ).all<Record<string, unknown>>();
+    "SELECT id, endpoint, health_path, enabled FROM nodes ORDER BY name LIMIT ?"
+  ).bind(maxNodes).all<Record<string, unknown>>();
   const nodes = result.results || [];
   for (let offset = 0; offset < nodes.length; offset += 5) {
     const batch = nodes.slice(offset, offset + 5);
@@ -112,10 +119,12 @@ async function probeNodes(env: Env): Promise<void> {
         const target = new URL(String(node.health_path || "/health"), base);
         if (target.origin !== base.origin) throw new Error("CROSS_ORIGIN_HEALTH_PATH");
         const started = Date.now();
+        const configuredTimeout = Number(env.RADAR_TIMEOUT_MS || 3000);
+        const timeoutMs = Math.max(1000, Math.min(5000, Number.isFinite(configuredTimeout) ? configuredTimeout : 3000));
         const response = await fetch(target.toString(), {
           method: "GET",
           headers: { "accept": "application/json" },
-          signal: AbortSignal.timeout(3000),
+          signal: AbortSignal.timeout(timeoutMs),
           redirect: "error"
         });
         const latency = Date.now() - started;
@@ -151,7 +160,7 @@ async function upsertNode(request: Request, env: Env): Promise<Response> {
   if (!authorized(request, env.ADMIN_API_TOKEN)) return json({ ok: false, error: "UNAUTHORIZED" }, 401);
   const db = dbUnavailable(env);
   if (db) return db;
-  const body = await readJson(request);
+  const body = await readJson(request, env);
   if (!body) return json({ ok: false, error: "INVALID_JSON_OR_BODY_TOO_LARGE" }, 400);
   const id = typeof body.id === "string" ? body.id.trim() : "";
   const name = typeof body.name === "string" ? body.name.trim() : "";
