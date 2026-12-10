@@ -1,3 +1,4 @@
+import { TRANSPORT_PROFILES } from "./transport-profiles";
 interface Env {
   DB?: D1Database;
   APP_ENV?: string;
@@ -47,8 +48,8 @@ function constantTimeEqual(a: string, b: string): boolean {
 function authorized(request: Request, secret: string | undefined): boolean {
   if (!secret) return false;
   const header = request.headers.get("Authorization") || "";
-  const supplied = header.startsWith("Bearer ") ? header.slice(7) : "";
-  return constantTimeEqual(supplied, secret);
+  const supplied = header.startsWith("Bearer ") ? header.slice(7).trim() : "";
+  return constantTimeEqual(supplied, secret.trim());
 }
 
 async function sha256(value: string): Promise<string> {
@@ -80,15 +81,53 @@ async function health(env: Env): Promise<Response> {
   if (db) return db;
   try {
     await env.DB!.prepare("SELECT 1 AS ok").first();
+    const requiredTables = ["nodes","subscriptions","config_profiles","client_credentials","audit_events","ip_issue_limits"];
+    const schemaResult = await env.DB!.prepare(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN (" + requiredTables.map(() => "?").join(",") + ")"
+    ).bind(...requiredTables).all<{ name: string }>();
+    const existingTables = new Set((schemaResult.results || []).map((row) => row.name));
+    const missingTables = requiredTables.filter((name) => !existingTables.has(name));
+    if (missingTables.length) {
+      return json({
+        ok: false,
+        service: "ZERYNX Config Engine",
+        status: "database_schema_incomplete",
+        control_plane: "degraded",
+        database: "connected",
+        schema: "incomplete",
+        missing_tables: missingTables,
+        timestamp: new Date().toISOString()
+      }, 503);
+    }
+    const nodeStats = await env.DB!.prepare(
+      "SELECT COUNT(*) AS configured, SUM(CASE WHEN enabled = 1 AND status = 'online' THEN 1 ELSE 0 END) AS online FROM nodes"
+    ).first<{ configured: number; online: number | null }>();
+    const configuredNodes = Number(nodeStats?.configured || 0);
+    const onlineNodes = Number(nodeStats?.online || 0);
     return json({
       ok: true,
       service: "ZERYNX Config Engine",
-      status: "operational",
+      status: "control_plane_operational",
+      control_plane: "operational",
+      data_plane: "vless_ws_tcp_implemented",
+      config_generation: "real_vless_ws_tls",
       database: "connected",
+      schema: "ready",
+      node_registry: {
+        configured_nodes: configuredNodes,
+        online_nodes: onlineNodes,
+        status: configuredNodes === 0 ? "not_configured" : onlineNodes > 0 ? "has_online_nodes" : "no_online_nodes",
+        automatic_probe: false
+      },
+      routing: {
+        mode: "shared_worker_edge",
+        country_specific_nodes: false
+      },
       timestamp: new Date().toISOString()
     });
-  } catch {
-    return json({ ok: false, service: "ZERYNX Config Engine", database: "unavailable" }, 503);
+  } catch (error) {
+    console.error("ZERYNX_HEALTH_CHECK_FAILURE", error instanceof Error ? error.message : String(error));
+    return json({ ok: false, service: "ZERYNX Config Engine", database: "unavailable", schema: "unknown" }, 503);
   }
 }
 
@@ -150,9 +189,99 @@ async function radar(env: Env): Promise<Response> {
     const result = await env.DB!.prepare(
       "SELECT id, name, region, enabled, status, last_check_at, last_latency_ms FROM nodes ORDER BY name LIMIT 40"
     ).all<Record<string, unknown>>();
-    return json({ ok: true, checked_at: new Date().toISOString(), total: result.results?.length || 0, nodes: result.results || [] });
+    return json({ ok: true, checked_at: new Date().toISOString(), total: result.results?.length || 0, probe_mode: "stored_status_only", automatic_probe: false, nodes: result.results || [] });
   } catch {
     return json({ ok: false, error: "RADAR_QUERY_FAILED" }, 503);
+  }
+}
+
+async function capacity(env: Env): Promise<Response> {
+  const db = dbUnavailable(env); if (db) return db;
+  try {
+    const now = new Date().toISOString();
+    const result = await env.DB!.prepare("SELECT server_code, COUNT(*) AS active_accounts FROM subscriptions WHERE status = 'active' AND expires_at > ? AND (quota_bytes IS NULL OR used_bytes < quota_bytes) GROUP BY server_code").bind(now).all<{server_code:string;active_accounts:number}>();
+    const counts = new Map((result.results||[]).map(r=>[r.server_code,Number(r.active_accounts||0)]));
+    const plans = [
+      {server_code:"DE",country_code:"DE",name:"Germany",quota_gb:500,capacity:5,protocol:"VLESS",transport:"WebSocket + TLS",profile_count:8,validity_days:7},
+      {server_code:"GB",country_code:"GB",name:"United Kingdom",quota_gb:50,capacity:5,protocol:"VLESS",transport:"WebSocket + TLS",profile_count:8,validity_days:7},
+      {server_code:"US",country_code:"US",name:"United States",quota_gb:30,capacity:10,protocol:"VLESS",transport:"WebSocket + TLS",profile_count:8,validity_days:7},
+      {server_code:"TR",country_code:"TR",name:"Türkiye",quota_gb:15,capacity:20,protocol:"VLESS",transport:"WebSocket + TLS",profile_count:8,validity_days:7}
+    ].map(p=>{const active_accounts=counts.get(p.server_code)||0;const reserved_accounts=p.server_code==="DE"?1:0;const real_capacity=p.capacity-reserved_accounts;const display_accounts=reserved_accounts+active_accounts;return {...p,active_accounts,display_accounts,issuance_enabled:active_accounts<real_capacity,availability:active_accounts<real_capacity?"available":"capacity_reached"};});
+    return json({ok:true,checked_at:now,plans});
+  } catch { return json({ok:false,error:"CAPACITY_QUERY_FAILED"},503); }
+}
+
+async function adminOverview(request: Request, env: Env): Promise<Response> {
+  if (!authorized(request, env.ADMIN_API_TOKEN)) return json({ ok: false, error: "UNAUTHORIZED" }, 401);
+  const db = dbUnavailable(env);
+  if (db) return db;
+  try {
+    const now = new Date().toISOString();
+    const recentCutoff = new Date(Date.now() - 5 * 60 * 1000).toISOString();
+    const [totals, byServer, nodes, profiles, recentActivity] = await Promise.all([
+      env.DB!.prepare(
+        "SELECT COUNT(*) AS total, " +
+        "SUM(CASE WHEN status='active' AND expires_at>? AND (quota_bytes IS NULL OR used_bytes<quota_bytes) THEN 1 ELSE 0 END) AS active, " +
+        "SUM(CASE WHEN status='expired' OR (status='active' AND expires_at<=?) THEN 1 ELSE 0 END) AS expired, " +
+        "SUM(CASE WHEN status='revoked' OR status='suspended' THEN 1 ELSE 0 END) AS disabled, " +
+        "SUM(CASE WHEN last_usage_at>=? THEN 1 ELSE 0 END) AS recently_active_5m, " +
+        "COALESCE(SUM(used_bytes),0) AS used_bytes, " +
+        "COALESCE(SUM(CASE WHEN quota_bytes IS NULL THEN 0 ELSE quota_bytes END),0) AS finite_quota_bytes " +
+        "FROM subscriptions"
+      ).bind(now, now, recentCutoff).first<Record<string, number>>(),
+      env.DB!.prepare(
+        "SELECT server_code, COUNT(*) AS total, " +
+        "SUM(CASE WHEN status='active' AND expires_at>? AND (quota_bytes IS NULL OR used_bytes<quota_bytes) THEN 1 ELSE 0 END) AS active, " +
+        "COALESCE(SUM(used_bytes),0) AS used_bytes " +
+        "FROM subscriptions GROUP BY server_code ORDER BY server_code"
+      ).bind(now).all<Record<string, unknown>>(),
+      env.DB!.prepare(
+        "SELECT COUNT(*) AS configured, SUM(CASE WHEN enabled=1 AND status='online' THEN 1 ELSE 0 END) AS online " +
+        "FROM nodes"
+      ).first<Record<string, number>>(),
+      env.DB!.prepare("SELECT COUNT(*) AS total FROM config_profiles WHERE enabled=1").first<Record<string, number>>(),
+      env.DB!.prepare(
+        "SELECT substr(id, -8) AS subscription_ref, substr(user_id, -8) AS user_ref, server_code, status, " +
+        "expires_at, quota_bytes, used_bytes, last_usage_at, " +
+        "CASE WHEN last_usage_at>=? THEN 1 ELSE 0 END AS recently_active_5m " +
+        "FROM subscriptions ORDER BY COALESCE(last_usage_at, created_at) DESC LIMIT 50"
+      ).bind(recentCutoff).all<Record<string, unknown>>()
+    ]);
+    const t = totals || {};
+    const n = nodes || {};
+    return json({
+      ok: true,
+      checked_at: now,
+      subscriptions: {
+        total: Number(t.total || 0),
+        active: Number(t.active || 0),
+        expired: Number(t.expired || 0),
+        disabled: Number(t.disabled || 0),
+        recently_active_5m: Number(t.recently_active_5m || 0),
+        used_bytes: Number(t.used_bytes || 0),
+        finite_quota_bytes: Number(t.finite_quota_bytes || 0)
+      },
+      profiles: { enabled: Number(profiles?.total || 0) },
+      nodes: {
+        configured: Number(n.configured || 0),
+        online: Number(n.online || 0)
+      },
+      recent_activity: (recentActivity.results || []).map(row => ({
+        subscription_ref: String(row.subscription_ref || ""),
+        user_ref: String(row.user_ref || ""),
+        server_code: String(row.server_code || "unknown"),
+        status: String(row.status || "unknown"),
+        expires_at: String(row.expires_at || ""),
+        quota_bytes: row.quota_bytes === null ? null : Number(row.quota_bytes || 0),
+        used_bytes: Number(row.used_bytes || 0),
+        last_usage_at: row.last_usage_at ? String(row.last_usage_at) : null,
+        recently_active_5m: Number(row.recently_active_5m || 0) === 1
+      })),
+      activity_note: "recently_active_5m counts subscriptions with a usage report in the last five minutes; it is not a live connected-session count."
+    });
+  } catch (error) {
+    console.error("ZERYNX_ADMIN_OVERVIEW_FAILURE", error instanceof Error ? error.message : String(error));
+    return json({ ok: false, error: "ADMIN_OVERVIEW_QUERY_FAILED" }, 503);
   }
 }
 
@@ -190,6 +319,104 @@ async function upsertNode(request: Request, env: Env): Promise<Response> {
   }
 }
 
+
+async function createSubscription(request: Request, env: Env, publicRequest = false): Promise<Response> {
+  const db=dbUnavailable(env);if(db)return db;
+  const body=await readJson(request,env);if(!body)return json({ok:false,error:"INVALID_JSON_OR_BODY_TOO_LARGE"},400);
+  const requestedPlan=String(body.server_code??body.plan_code??"").trim().toUpperCase();
+  const serverCode=({DE:"DE",GERMANY:"DE",GB:"GB",UK:"GB",US:"US",USA:"US","UNITED STATES":"US",TR:"TR",TURKEY:"TR",TURKIYE:"TR","TÜRKIYE":"TR","100GB":"DE","50GB":"GB","30GB":"US","15GB":"TR"} as Record<string,string>)[requestedPlan]||"";
+  if(!serverCode)return json({ok:false,error:"INVALID_SERVER",allowed:["DE","GB","US","TR"]},400);
+  const plan=({DE:{name:"Germany",quota:500*1024**3,quotaGb:500},GB:{name:"United Kingdom",quota:50*1024**3,quotaGb:50},US:{name:"United States",quota:30*1024**3,quotaGb:30},TR:{name:"Türkiye",quota:15*1024**3,quotaGb:15}} as const)[serverCode as "DE"|"GB"|"US"|"TR"];
+  const vipCode=typeof body.vip_code==="string"?body.vip_code.trim():"";
+  if(vipCode.length>128)return json({ok:false,error:"INVALID_VIP_CODE"},400);
+  const vipDigest=await sha256(vipCode);
+  const vipUnlimited=vipDigest==="a1a90343c964f4c58555d5ea78cf5e863d27e989646af0ce5b797904a2c2e8f9";
+  const vipNoExpiry=vipUnlimited||vipDigest==="1f6a138f8629fe94feff829a4f3037c850b0260b2dbc13262816bf37926caf9";
+  if(vipCode&&!vipNoExpiry)return json({ok:false,error:"INVALID_VIP_CODE"},400);
+  const quotaBytes=vipUnlimited?null:plan.quota,unlimitedExpiry=vipNoExpiry;
+  const createdAt=new Date().toISOString();
+  const expiresAt=unlimitedExpiry?"9999-12-31T23:59:59.000Z":new Date(Date.now()+7*86400000).toISOString();
+  const ownerIp=request.headers.get("CF-Connecting-IP")||"";if(!ownerIp)return json({ok:false,error:"CLIENT_IP_UNAVAILABLE"},503);const ownerIpHash=await sha256("zerynx-owner-ip:"+ownerIp);
+  const id=crypto.randomUUID(),userId=crypto.randomUUID();
+  if(publicRequest){
+    try{
+      const lockUntil=new Date(Date.now()+7*86400000).toISOString();
+      // Atomically refuse issuance when this IP already owns a live subscription.
+      // Keep the active-subscription check inside the lock INSERT to close concurrent-request races.
+      const lock=await env.DB!.prepare(
+        "INSERT INTO ip_issue_limits (owner_ip_hash,expires_at,subscription_id,created_at) " +
+        "SELECT ?,?,?,? WHERE NOT EXISTS (" +
+        "SELECT 1 FROM subscriptions WHERE owner_ip_hash=? AND status='active' AND expires_at>? " +
+        "AND (quota_bytes IS NULL OR used_bytes < quota_bytes)) " +
+        "ON CONFLICT(owner_ip_hash) DO UPDATE SET expires_at=excluded.expires_at,subscription_id=excluded.subscription_id,created_at=excluded.created_at " +
+        "WHERE ip_issue_limits.expires_at <= ?"
+      ).bind(ownerIpHash,lockUntil,id,createdAt,ownerIpHash,createdAt,createdAt).run();
+      if(!Number(lock.meta?.changes||0)){
+        const active=await env.DB!.prepare(
+          "SELECT expires_at,unlimited_expiry FROM subscriptions WHERE owner_ip_hash=? AND status='active' " +
+          "AND expires_at>? AND (quota_bytes IS NULL OR used_bytes < quota_bytes) ORDER BY created_at DESC LIMIT 1"
+        ).bind(ownerIpHash,createdAt).first<{expires_at:string;unlimited_expiry:number}>();
+        if(active)return json({ok:false,error:"ACTIVE_SUBSCRIPTION_EXISTS",expires_at:active.unlimited_expiry?null:active.expires_at,unlimited_expiry:Boolean(active.unlimited_expiry)},409);
+        return json({ok:false,error:"RATE_LIMITED",retry_after:604800},429,{"retry-after":"604800"});
+      }
+    }catch{return json({ok:false,error:"IP_ISSUANCE_LOCK_FAILED"},503);}
+  }
+  const token=crypto.randomUUID().replaceAll("-","")+crypto.randomUUID().replaceAll("-","");
+  const clientUuid=crypto.randomUUID(),tokenHash=await sha256(token),uuidHash=await sha256(clientUuid.toLowerCase());
+  const host=new URL(request.url).hostname,tag=({DE:"Germany",GB:"UK",US:"USA",TR:"Türkiye"} as const)[serverCode as "DE"|"GB"|"US"|"TR"];
+  const configUris=TRANSPORT_PROFILES.map((profile)=>"vless://"+clientUuid+"@"+host+":443?encryption=none&security=tls&sni="+encodeURIComponent(host)+"&type=ws&host="+encodeURIComponent(host)+"&path="+encodeURIComponent("/api/v1/connect?profile="+profile.id)+"#ZERYNX-"+tag+"-"+profile.label.replace(/[^A-Za-z0-9]+/g,"-"));
+  // country_code is a legacy column constrained by the original schema to DE/GB.
+  // server_code is the authoritative field for all four current plans.
+  const countryCode=serverCode==="DE"?"DE":"GB",planCode=plan.quotaGb+"GB";
+  try{
+    const statements=[
+      env.DB!.prepare("INSERT INTO subscriptions (id,user_id,token_hash,status,expires_at,quota_bytes,used_bytes,country_code,server_code,unlimited_expiry,created_at,owner_ip_hash) VALUES (?,?,?,'active',?,?,0,?,?,?,?,?)").bind(id,userId,tokenHash,expiresAt,quotaBytes,countryCode,serverCode,unlimitedExpiry?1:0,createdAt,ownerIpHash),
+      env.DB!.prepare("INSERT INTO client_credentials (id,subscription_id,uuid_hash) VALUES (?,?,?)").bind(crypto.randomUUID(),id,uuidHash),
+      ...configUris.map((uri,i)=>env.DB!.prepare("INSERT INTO config_profiles (id,subscription_id,protocol,display_name,config_uri,enabled) VALUES (?,?,'vless-ws-tls',?,?,1)").bind(crypto.randomUUID(),id,"ZERYNX "+tag+" · Profile "+String(i+1).padStart(2,"0"),uri)),
+      env.DB!.prepare("INSERT INTO audit_events (id,event_type,subject_id,detail_json) VALUES (?,'subscription.created',?,?)").bind(crypto.randomUUID(),id,JSON.stringify({server_code:serverCode,plan_code:planCode,validity_days:unlimitedExpiry?null:7,vip:vipUnlimited?"unlimited":vipNoExpiry?"expiry_only":"none"}))
+    ];
+    await env.DB!.batch(statements);
+    const feedUrl="https://zerynx-vless-prod.pite-harry.workers.dev/api/v1/subscriptions/"+token+"/feed";
+    const dashboardUrl="https://zerynxit.github.io/subscription.html?token="+token;
+    return json({ok:true,subscription:{id,server_code:serverCode,plan_code:planCode,plan_name:"ZERYNX "+tag+" "+(vipUnlimited?"Unlimited":planCode),quota_bytes:quotaBytes,unlimited_expiry:unlimitedExpiry,validity_days:unlimitedExpiry?null:7,expires_at:unlimitedExpiry?null:expiresAt},subscription_url:dashboardUrl,dashboard_url:dashboardUrl,subscription_feed_url:feedUrl,config_uri:configUris[0],config_count:8,token},201);
+  }catch(error){
+    if(publicRequest){
+      try{await env.DB!.prepare("DELETE FROM ip_issue_limits WHERE owner_ip_hash=? AND subscription_id=?").bind(ownerIpHash,id).run();}
+      catch(cleanupError){console.error("ZERYNX_ISSUANCE_LOCK_CLEANUP_FAILURE",cleanupError instanceof Error?cleanupError.message:String(cleanupError));}
+    }
+    const message=error instanceof Error?error.message:String(error);
+    const diagnosticId=request.headers.get("cf-ray")||crypto.randomUUID();
+    if(message.includes("SERVER_CAPACITY_REACHED")||message.includes("COUNTRY_CAPACITY_REACHED"))
+      return json({ok:false,error:"SERVER_CAPACITY_REACHED",diagnostic_id:diagnosticId},409);
+    const errorCode=message.includes("CHECK constraint failed")?"SUBSCRIPTION_DATA_CONSTRAINT_FAILED"
+      :message.includes("no such table")?"SUBSCRIPTION_SCHEMA_MISSING"
+      :message.includes("FOREIGN KEY constraint failed")?"SUBSCRIPTION_RELATION_FAILED"
+      :"SUBSCRIPTION_CREATE_FAILED";
+    console.error("ZERYNX_SUBSCRIPTION_CREATE_FAILURE",JSON.stringify({
+      diagnostic_id:diagnosticId,stage:"subscription_batch",server_code:serverCode,
+      error_code:errorCode,error_name:error instanceof Error?error.name:"UnknownError",
+      error_message:message.slice(0,500),stack:error instanceof Error?error.stack:undefined
+    }));
+    return json({ok:false,error:errorCode,stage:"subscription_persist",diagnostic_id:diagnosticId},503);
+  }
+}
+
+async function subscriptionFeed(request: Request, env: Env, token: string): Promise<Response> {
+  const db=dbUnavailable(env);if(db)return db;
+  if(!/^[A-Za-z0-9_-]{24,160}$/.test(token))return new Response("not found",{status:404});
+  try{
+    const hash=await sha256(token);
+    const row=await env.DB!.prepare("SELECT id,status,expires_at,quota_bytes,used_bytes,upload_bytes,download_bytes FROM subscriptions WHERE token_hash=? LIMIT 1").bind(hash).first<Record<string,unknown>>();
+    if(!row)return new Response("not found",{status:404});
+    const active=row.status==="active"&&Date.parse(String(row.expires_at))>Date.now()&&(row.quota_bytes===null||Number(row.used_bytes||0)<Number(row.quota_bytes));
+    if(!active)return new Response("subscription inactive",{status:410,headers:{"Cache-Control":"no-store"}});
+    const result=await env.DB!.prepare("SELECT config_uri FROM config_profiles WHERE subscription_id=? AND enabled=1 ORDER BY created_at,id LIMIT 8").bind(row.id).all<{config_uri:string}>();
+    const uris=(result.results||[]).map(x=>x.config_uri).filter(Boolean);
+    if(!uris.length)return new Response("no profiles",{status:404});
+    return new Response(btoa(uris.join("\n")+"\n"),{status:200,headers:{"Content-Type":"text/plain; charset=utf-8","Cache-Control":"no-store, no-cache, must-revalidate","Profile-Title":"base64:WkVSWU5Y","Subscription-Userinfo":"upload="+Number(row.upload_bytes||0)+"; download="+Number(row.download_bytes||0)+"; total="+(row.quota_bytes===null?"0":Number(row.quota_bytes))+"; expire="+(String(row.expires_at).startsWith("9999")?"0":Math.floor(Date.parse(String(row.expires_at))/1000))}});
+  }catch{return new Response("subscription unavailable",{status:503,headers:{"Cache-Control":"no-store"}});}
+}
+
 async function subscription(request: Request, env: Env, token: string): Promise<Response> {
   const db = dbUnavailable(env);
   if (db) return db;
@@ -197,7 +424,7 @@ async function subscription(request: Request, env: Env, token: string): Promise<
   try {
     const tokenHash = await sha256(token);
     const row = await env.DB!.prepare(
-      "SELECT s.id, s.status, s.expires_at, s.quota_bytes, s.used_bytes, s.last_usage_at, n.name AS node_name FROM subscriptions s LEFT JOIN nodes n ON n.id = s.node_id WHERE s.token_hash = ? LIMIT 1"
+      "SELECT s.id, s.status, s.expires_at, s.quota_bytes, s.used_bytes, s.upload_bytes, s.download_bytes, s.last_usage_at, s.country_code, s.server_code, s.unlimited_expiry, n.name AS node_name, n.region AS node_region FROM subscriptions s LEFT JOIN nodes n ON n.id = s.node_id WHERE s.token_hash = ? LIMIT 1"
     ).bind(tokenHash).first<Record<string, unknown>>();
     if (!row) return json({ ok: false, error: "NOT_FOUND" }, 404);
     const expiryMs = Date.parse(String(row.expires_at));
@@ -210,18 +437,40 @@ async function subscription(request: Request, env: Env, token: string): Promise<
     }
     const used = Number(row.used_bytes || 0);
     const quota = row.quota_bytes === null ? null : Number(row.quota_bytes);
+    const quotaExhausted = quota !== null && used >= quota;
+    const accessEnabled = status === "active" && !quotaExhausted;
+    const profileResult = accessEnabled
+      ? await env.DB!.prepare(
+          "SELECT id, protocol, display_name, config_uri FROM config_profiles WHERE subscription_id = ? AND enabled = 1 ORDER BY created_at, id LIMIT 8"
+        ).bind(row.id).all<Record<string, unknown>>()
+      : { results: [] as Record<string, unknown>[] };
+    const profiles = (profileResult.results || []).map((profile) => ({
+      id: String(profile.id),
+      protocol: String(profile.protocol),
+      name: String(profile.display_name),
+      uri: String(profile.config_uri)
+    }));
     return json({
       ok: true,
       subscription: {
-        status,
-        expires_at: row.expires_at,
-        seconds_remaining: Math.max(0, Math.floor((Date.parse(String(row.expires_at)) - Date.now()) / 1000)),
+        status: quotaExhausted && status === "active" ? "quota_exhausted" : status,
+        access_enabled: accessEnabled,
+        expires_at: Number(row.unlimited_expiry || 0) === 1 ? null : row.expires_at,
+        seconds_remaining: Number(row.unlimited_expiry || 0) === 1 ? null : Math.max(0, Math.floor((Date.parse(String(row.expires_at)) - Date.now()) / 1000)),
+        unlimited_expiry: Number(row.unlimited_expiry || 0) === 1,
         usage_bytes: used,
+        upload_bytes: Number(row.upload_bytes || 0),
+        download_bytes: Number(row.download_bytes || 0),
         quota_bytes: quota,
         remaining_bytes: quota === null ? null : Math.max(0, quota - used),
         usage_percent: quota && quota > 0 ? Math.min(100, Math.round((used / quota) * 10000) / 100) : null,
         last_usage_at: row.last_usage_at,
-        node: row.node_name
+        node: row.node_name,
+        node_region: row.node_region,
+        country_code: row.country_code,
+        server_code: row.server_code,
+        plan_name: ({ DE: "Germany 500GB", GB: "United Kingdom 50GB", US: "United States 30GB", TR: "Türkiye 15GB" } as Record<string,string>)[String(row.server_code || row.country_code)] || "ZERYNX Global",
+        configs: profiles
       }
     });
   } catch {
@@ -252,6 +501,7 @@ async function ingestUsage(request: Request, env: Env): Promise<Response> {
     await env.DB!.prepare(
       "INSERT OR IGNORE INTO usage_events (id, subscription_id, node_id, upload_bytes, download_bytes, source_event_id, occurred_at) VALUES (?, ?, ?, ?, ?, ?, ?)"
     ).bind(crypto.randomUUID(), subscriptionId, nodeId, upload, download, eventId, occurredAt).run();
+    // The D1 insert trigger updates the subscription counter exactly once per event.
     const totals = await env.DB!.prepare(
       "SELECT used_bytes, last_usage_at FROM subscriptions WHERE id = ? LIMIT 1"
     ).bind(subscriptionId).first<{ used_bytes: number; last_usage_at: string | null }>();
@@ -275,6 +525,44 @@ async function enforceRateLimit(request: Request, env: Env, bucket: string, limi
   return null;
 }
 
+
+async function validateVip(request: Request, env: Env): Promise<Response> {
+  const body=await readJson(request,env);if(!body)return json({ok:false,error:"INVALID_JSON_OR_BODY_TOO_LARGE"},400);
+  const code=typeof body.code==="string"?body.code.trim():"";
+  if(!code||code.length>128)return json({ok:false,error:"INVALID_VIP_CODE"},400);
+  if(code.toUpperCase()==="DELETE ALL")return json({ok:true,type:"delete_all"});
+  const digest=await sha256(code);
+  if(digest==="a1a90343c964f4c58555d5ea78cf5e863d27e989646af0ce5b797904a2c2e8f9")return json({ok:true,type:"unlimited"});
+  if(digest==="1f6a138f8629fe94feff829a4f3037c850b0260b2dbc13262816bf37926caf9")return json({ok:true,type:"expiry_only"});
+  return json({ok:false,error:"INVALID_VIP_CODE"},400);
+}
+async function deleteAllForIp(request: Request, env: Env): Promise<Response> {
+  const db=dbUnavailable(env);if(db)return db;
+  const body=await readJson(request,env);if(!body)return json({ok:false,error:"INVALID_JSON_OR_BODY_TOO_LARGE"},400);
+  const code=typeof body.code==="string"?body.code.trim():"";
+  if(code.toUpperCase()!=="DELETE ALL")return json({ok:false,error:"INVALID_VIP_CODE"},400);
+  const ip=request.headers.get("CF-Connecting-IP")||"";
+  if(!ip)return json({ok:false,error:"CLIENT_IP_UNAVAILABLE"},503);
+  const ownerIpHash=await sha256("zerynx-owner-ip:"+ip);
+  try {
+    const rows=await env.DB!.prepare("SELECT id FROM subscriptions WHERE owner_ip_hash=? AND status!='revoked'").bind(ownerIpHash).all<{id:string}>();
+    const ids=(rows.results||[]).map(x=>x.id);
+    const now=new Date().toISOString();
+    const statements: D1PreparedStatement[]=[
+      env.DB!.prepare("DELETE FROM config_profiles WHERE subscription_id IN (SELECT id FROM subscriptions WHERE owner_ip_hash=?)").bind(ownerIpHash),
+      env.DB!.prepare("UPDATE subscriptions SET status='revoked',updated_at=? WHERE owner_ip_hash=? AND status!='revoked'").bind(now,ownerIpHash),
+      env.DB!.prepare("DELETE FROM ip_issue_limits WHERE owner_ip_hash=?").bind(ownerIpHash)
+    ];
+    if(ids.length)statements.push(env.DB!.prepare("INSERT INTO audit_events (id,event_type,subject_id,detail_json) VALUES (?,'subscription.delete_all_ip',NULL,?)").bind(crypto.randomUUID(),JSON.stringify({count:ids.length,owner_ip_hash_prefix:ownerIpHash.slice(0,12)})));
+    await env.DB!.batch(statements);
+    if(env.RATE_LIMIT) {
+      const window=Math.floor(Date.now()/(604800*1000));
+      await env.RATE_LIMIT.delete("rl:public-config-create:"+ip+":"+window);
+    }
+    return json({ok:true,deleted_count:ids.length,capacity_refreshed:true});
+  } catch { return json({ok:false,error:"DELETE_ALL_FAILED"},503); }
+}
+
 async function handle(request: Request, env: Env): Promise<Response> {
   const url = new URL(request.url);
   const path = url.pathname.replace(/\/+$/, "") || "/";
@@ -288,13 +576,21 @@ async function handle(request: Request, env: Env): Promise<Response> {
   }
   if (path === "/api/v1/health" && request.method === "GET") return health(env);
   if (path === "/api/v1/radar" && request.method === "GET") return radar(env);
+  if (path === "/api/v1/admin/overview" && request.method === "GET") return adminOverview(request, env);
+  if (path === "/api/v1/capacity" && request.method === "GET") return capacity(env);
   if (path === "/api/v1/admin/nodes" && request.method === "POST") return upsertNode(request, env);
-  if (path === "/api/v1/usage/report" && request.method === "POST") return ingestUsage(request, env);
-  if (path === "/api/v1/configs/create" && request.method === "POST") {
-    const limited = await enforceRateLimit(request, env, "config-create", 5, 60);
-    if (limited) return limited;
-    return json({ ok: false, error: "ENGINE_NOT_CONNECTED", message: "No real VPN node/provisioner is configured. No fake configuration was generated." }, 503);
+  if (path === "/api/v1/admin/subscriptions" && request.method === "POST") {
+    if (!authorized(request, env.ADMIN_API_TOKEN)) return json({ ok: false, error: "UNAUTHORIZED" }, 401);
+    return createSubscription(request, env);
   }
+  if (path === "/api/v1/usage/report" && request.method === "POST") return ingestUsage(request, env);
+  if (path === "/api/v1/vip/validate" && request.method === "POST") return validateVip(request,env);
+  if (path === "/api/v1/vip/delete-all" && request.method === "POST") return deleteAllForIp(request,env);
+  if (path === "/api/v1/configs/create" && request.method === "POST") {
+    return createSubscription(request, env, true);
+  }
+  const feedMatch = path.match(/^\/api\/v1\/subscriptions\/([A-Za-z0-9_-]+)\/feed$/);
+  if (feedMatch && request.method === "GET") return subscriptionFeed(request, env, feedMatch[1]);
   const match = path.match(/^\/api\/v1\/subscriptions\/([A-Za-z0-9_-]+)$/);
   if (match && request.method === "GET") return subscription(request, env, match[1]);
   return json({ ok: false, error: "NOT_FOUND" }, 404);
@@ -303,6 +599,12 @@ async function handle(request: Request, env: Env): Promise<Response> {
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     try {
+      const url = new URL(request.url);
+      const normalizedPath = url.pathname.replace(/\/+$/, "") || "/";
+      if (normalizedPath === "/api/v1/connect") {
+        const { handleVlessWebSocket } = await import("./vless");
+        return await handleVlessWebSocket(request, env);
+      }
       const response = await handle(request, env);
       const headers = new Headers(response.headers);
       for (const [key, value] of Object.entries(corsHeaders(request, env))) headers.set(key, value);
@@ -310,20 +612,10 @@ export default {
       headers.set("referrer-policy", "no-referrer");
       headers.set("x-frame-options", "DENY");
       headers.set("content-security-policy", "default-src 'none'; frame-ancestors 'none'");
-      return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
+      return new Response(response.body, { status: response.status, headers });
     } catch (error) {
-      const incident = crypto.randomUUID();
-      console.error("ZERYNX_REQUEST_FAILURE", { incident, message: error instanceof Error ? error.message : "unknown" });
-      return json({ ok: false, error: "INTERNAL_ERROR", incident }, 500, corsHeaders(request, env));
+      console.error("ZERYNX_REQUEST_FAILURE", error instanceof Error ? error.stack : String(error));
+      return json({ ok: false, error: "INTERNAL_ERROR" }, 500, corsHeaders(request, env));
     }
-  },
-  async scheduled(_controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
-    ctx.waitUntil((async () => {
-      try {
-        await probeNodes(env);
-      } catch (error) {
-        console.error("ZERYNX_RADAR_CRON_FAILURE", { message: error instanceof Error ? error.message : "unknown" });
-      }
-    })());
   }
 };
