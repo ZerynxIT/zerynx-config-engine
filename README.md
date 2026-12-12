@@ -48,9 +48,9 @@ Cloudflare Worker: zerynx-config-engine
         |
         +---- scheduled radar (every 5 minutes)
         |
-        +---- authenticated usage reports <---- node-side telemetry agent
+        +---- authenticated byte accounting <---- future relay session meter
         |
-        +---- future provisioner adapter ----> separately hosted permitted VPN engine
+        +---- future Cloudflare-native protocol relay / data plane (not connected yet)
 ```
 
 ## Current API
@@ -60,10 +60,12 @@ Cloudflare Worker: zerynx-config-engine
 | GET | `/` | Basic Worker response |
 | GET | `/api/v1/health` | Worker and D1 health |
 | GET | `/api/v1/radar` | Read cached node health results |
+| GET | `/api/v1/capacity` | Read DE/GB plan capacity and active account counts |
+| GET | `/api/v1/admin/overview` | Authenticated aggregate subscription, recent usage, node and profile telemetry (requires `ADMIN_API_TOKEN`) |
 | POST | `/api/v1/admin/nodes` | Authenticated node create/update/disable |
 | GET | `/api/v1/subscriptions/{token}` | Subscription state, expiry and usage |
 | POST | `/api/v1/usage/report` | Authenticated node usage event |
-| POST | `/api/v1/configs/create` | Rate-limited; deliberately fails closed until a real provisioner is connected |
+| POST | `/api/v1/configs/create` | Rate-limited; deliberately fails closed until the Cloudflare-native data plane and issuer are connected |
 
 All API routes are versioned under `/api/v1`. The public website is the only allowed browser origin by default.
 
@@ -81,12 +83,12 @@ These controls reduce common application-level causes of Error 1101 (uncaught ex
 
 ## Usage accounting and expiry
 
-- Usage is measured from the VPN node's authoritative upload/download byte counters—not from Worker request sizes or generated config text.
+- Usage must be measured from the authoritative Cloudflare data-plane upload/download byte counters—not from Worker request sizes or generated config text.
 - Each usage report must have a unique `event_id`; D1 uniqueness prevents duplicate events from being counted twice.
 - D1 triggers update the subscription byte counter in the same database transaction as an accepted usage event.
 - Subscription responses include used bytes, quota, remaining bytes, percentage and seconds remaining.
 - Expiry is calculated server-side from UTC timestamps.
-- Accurate usage requires a trusted node-side telemetry agent. Until it is connected, the system must report no measured traffic rather than invent a number.
+- Accurate usage requires the authenticated data-plane meter to be connected. Until it is connected, the system must report no measured traffic rather than invent a number.
 
 The KV limiter is an abuse-control layer, not a mathematically strict global quota: KV is eventually consistent. Strict per-user or per-IP enforcement at high concurrency should be moved to a Durable Object or Cloudflare Rate Limiting rule before opening high-volume public creation.
 
@@ -109,4 +111,9 @@ Local development uses `wrangler.toml`; production deployment uses the generated
 
 ## Important production boundary
 
-The current repository is a hardened control-plane foundation. It is not yet a production VPN service: no real node, provisioner, client configuration issuer or traffic telemetry agent is connected. The create-config route intentionally refuses to return fake or non-working configurations. Before public launch, integrate a permitted node/provisioner, add strict per-user limits, validate the client protocol output, and run staged load tests at the expected peak concurrency.
+The current repository is a hardened control-plane foundation. It is not yet a production VPN service: no Cloudflare-native protocol relay, client configuration issuer or authoritative traffic meter is connected. The create-config route intentionally refuses to return fake or non-working configurations. The target architecture is Cloudflare-first and does not assume a separate VPS; however, supported TCP/UDP transports, egress behavior, and country-exit claims must be validated against Cloudflare runtime limits before public launch. The database enforces a maximum of 25 active subscriptions per country, fixed quotas (DE 100 GiB, GB 50 GiB), seven-day validity, and no more than eight profiles per subscription. The public capacity endpoint reports plan availability but does not enable issuance.
+
+
+## Runtime verification
+
+Production deployment is gated by independent Worker startup, D1 binding, subscription lifecycle, and VLESS WebSocket/TCP echo checks. A configuration is considered usable only after the deployed Worker completes the end-to-end tunnel test and confirms byte accounting. Production checks validate the actual API and D1 health before any tunnel is considered ready. Release is gated by route verification, API and D1 health, temporary subscription creation, subscription-link retrieval, VLESS WebSocket handshake, raw TCP echo, and exact usage metering, with opt-in request tracing and Cloudflare error-code capture and request tracing for failures, with production health, subscription creation, CORS, VLESS TCP echo and byte metering tested on the same Worker endpoint used by the website, with control-plane startup isolated from VLESS.
