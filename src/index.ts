@@ -639,7 +639,7 @@ async function handle(request: Request, env: Env): Promise<Response> {
   if (path === "/api/v1/admin/overview" && request.method === "GET") return adminOverview(request, env);
   if (path === "/api/v1/admin/subscriptions" && request.method === "GET") return adminSubscriptions(request, env);
   if (path === "/api/v1/admin/nodes" && request.method === "GET") return adminNodes(request, env);
-  const revokeMatch = path.match(/^\\/api\\/v1\\/admin\\/subscriptions\\/([A-Za-z0-9_-]+)\\/revoke$/);
+  const revokeMatch = path.match(/^\/api\/v1\/admin\/subscriptions\/([A-Za-z0-9_-]+)\/revoke$/);
   if (revokeMatch && request.method === "POST") return revokeAdminSubscription(request, env, revokeMatch[1]);
   if (path === "/api/v1/capacity" && request.method === "GET") return capacity(env);
   if (path === "/api/v1/admin/nodes" && request.method === "POST") return upsertNode(request, env);
