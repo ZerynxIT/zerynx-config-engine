@@ -347,6 +347,44 @@ async function adminSubscriptions(request: Request, env: Env): Promise<Response>
     return json({ ok: false, error: "ADMIN_SUBSCRIPTIONS_QUERY_FAILED" }, 503);
   }
 }
+async function updateAdminSubscription(request: Request, env: Env, id: string): Promise<Response> {
+  if (!authorized(request, env.ADMIN_API_TOKEN)) return json({ ok: false, error: "UNAUTHORIZED" }, 401);
+  const db = dbUnavailable(env); if (db) return db;
+  if (!/^[A-Za-z0-9_-]{16,80}$/.test(id)) return json({ ok: false, error: "INVALID_SUBSCRIPTION_ID" }, 400);
+  const body = await readJson(request, env);
+  if (!body) return json({ ok: false, error: "INVALID_JSON_OR_BODY_TOO_LARGE" }, 400);
+  const hasQuota = Object.prototype.hasOwnProperty.call(body, "quota_gb");
+  const hasExpiry = Object.prototype.hasOwnProperty.call(body, "expires_at");
+  if (!hasQuota && !hasExpiry) return json({ ok: false, error: "NO_CHANGES" }, 400);
+  let quotaBytes: number | null | undefined;
+  if (hasQuota) {
+    const gb = body.quota_gb;
+    if (gb === null || gb === 0) quotaBytes = null;
+    else if (typeof gb === "number" && Number.isFinite(gb) && gb > 0 && gb <= 100000) quotaBytes = Math.floor(gb * 1024 ** 3);
+    else return json({ ok: false, error: "INVALID_QUOTA_GB" }, 400);
+  }
+  let expiresAt: string | undefined;
+  if (hasExpiry) {
+    if (body.expires_at === null || body.expires_at === "") expiresAt = "9999-12-31T23:59:59.000Z";
+    else if (typeof body.expires_at === "string" && Number.isFinite(Date.parse(body.expires_at)) && Date.parse(body.expires_at) > Date.now()) expiresAt = new Date(body.expires_at).toISOString();
+    else return json({ ok: false, error: "INVALID_EXPIRY" }, 400);
+  }
+  try {
+    const current = await env.DB!.prepare("SELECT id FROM subscriptions WHERE id = ? LIMIT 1").bind(id).first<{id:string}>();
+    if (!current) return json({ ok: false, error: "SUBSCRIPTION_NOT_FOUND" }, 404);
+    const sets: string[] = [];
+    const values: unknown[] = [];
+    if (hasQuota) { sets.push("quota_bytes = ?"); values.push(quotaBytes); }
+    if (expiresAt) { sets.push("expires_at = ?", "unlimited_expiry = ?"); values.push(expiresAt, expiresAt.startsWith("9999") ? 1 : 0); }
+    sets.push("updated_at = ?"); values.push(new Date().toISOString()); values.push(id);
+    await env.DB!.prepare("UPDATE subscriptions SET " + sets.join(", ") + " WHERE id = ?").bind(...values).run();
+    await env.DB!.prepare("INSERT INTO audit_events (id, event_type, subject_id, detail_json) VALUES (?, 'subscription.admin_update', ?, ?)").bind(crypto.randomUUID(), id, JSON.stringify({ quota_changed: hasQuota, expiry_changed: Boolean(expiresAt) })).run();
+    return json({ ok: true, id, quota_bytes: hasQuota ? quotaBytes : undefined, expires_at: expiresAt || undefined });
+  } catch (error) {
+    console.error("ZERYNX_ADMIN_SUBSCRIPTION_UPDATE_FAILURE", error instanceof Error ? error.message : String(error));
+    return json({ ok: false, error: "ADMIN_SUBSCRIPTION_UPDATE_FAILED" }, 503);
+  }
+}
 async function adminEvents(request: Request, env: Env): Promise<Response> {
   if (!authorized(request, env.ADMIN_API_TOKEN)) return json({ ok: false, error: "UNAUTHORIZED" }, 401);
   const db = dbUnavailable(env); if (db) return db;
@@ -658,6 +696,8 @@ async function handle(request: Request, env: Env): Promise<Response> {
   if (path === "/api/v1/admin/subscriptions" && request.method === "GET") return adminSubscriptions(request, env);
   if (path === "/api/v1/admin/nodes" && request.method === "GET") return adminNodes(request, env);
   if (path === "/api/v1/admin/events" && request.method === "GET") return adminEvents(request, env);
+  const updateMatch = path.match(/^\/api\/v1\/admin\/subscriptions\/([A-Za-z0-9_-]+)$/);
+  if (updateMatch && request.method === "PATCH") return updateAdminSubscription(request, env, updateMatch[1]);
   const revokeMatch = path.match(/^\/api\/v1\/admin\/subscriptions\/([A-Za-z0-9_-]+)\/revoke$/);
   if (revokeMatch && request.method === "POST") return revokeAdminSubscription(request, env, revokeMatch[1]);
   if (path === "/api/v1/capacity" && request.method === "GET") return capacity(env);
