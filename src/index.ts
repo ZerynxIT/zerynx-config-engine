@@ -1,10 +1,15 @@
 import { TRANSPORT_PROFILES } from "./transport-profiles";
+import { buildTransportConfigs } from "./config-generator";
 import { adminDashboard } from "./admin-dashboard";
+import { EMBEDDED_PANEL_HTML, EMBEDDED_PANEL_LOGO } from "./embedded-panel-assets";
+// @ts-ignore -- vendored JavaScript Worker source is bundled with Wrangler.
+import embeddedPanelWorker from "../embedded/vpn-panel/worker/src/index.js";
 interface Env {
   DB?: D1Database;
   APP_ENV?: string;
   ALLOWED_ORIGINS?: string;
   ADMIN_API_TOKEN?: string;
+  PANEL_BOOTSTRAP_PASSWORD?: string;
   USAGE_INGEST_TOKEN?: string;
   RATE_LIMIT?: KVNamespace;
   BOT_STATE?: KVNamespace;
@@ -347,44 +352,6 @@ async function adminSubscriptions(request: Request, env: Env): Promise<Response>
     return json({ ok: false, error: "ADMIN_SUBSCRIPTIONS_QUERY_FAILED" }, 503);
   }
 }
-async function updateAdminSubscription(request: Request, env: Env, id: string): Promise<Response> {
-  if (!authorized(request, env.ADMIN_API_TOKEN)) return json({ ok: false, error: "UNAUTHORIZED" }, 401);
-  const db = dbUnavailable(env); if (db) return db;
-  if (!/^[A-Za-z0-9_-]{16,80}$/.test(id)) return json({ ok: false, error: "INVALID_SUBSCRIPTION_ID" }, 400);
-  const body = await readJson(request, env);
-  if (!body) return json({ ok: false, error: "INVALID_JSON_OR_BODY_TOO_LARGE" }, 400);
-  const hasQuota = Object.prototype.hasOwnProperty.call(body, "quota_gb");
-  const hasExpiry = Object.prototype.hasOwnProperty.call(body, "expires_at");
-  if (!hasQuota && !hasExpiry) return json({ ok: false, error: "NO_CHANGES" }, 400);
-  let quotaBytes: number | null | undefined;
-  if (hasQuota) {
-    const gb = body.quota_gb;
-    if (gb === null || gb === 0) quotaBytes = null;
-    else if (typeof gb === "number" && Number.isFinite(gb) && gb > 0 && gb <= 100000) quotaBytes = Math.floor(gb * 1024 ** 3);
-    else return json({ ok: false, error: "INVALID_QUOTA_GB" }, 400);
-  }
-  let expiresAt: string | undefined;
-  if (hasExpiry) {
-    if (body.expires_at === null || body.expires_at === "") expiresAt = "9999-12-31T23:59:59.000Z";
-    else if (typeof body.expires_at === "string" && Number.isFinite(Date.parse(body.expires_at)) && Date.parse(body.expires_at) > Date.now()) expiresAt = new Date(body.expires_at).toISOString();
-    else return json({ ok: false, error: "INVALID_EXPIRY" }, 400);
-  }
-  try {
-    const current = await env.DB!.prepare("SELECT id FROM subscriptions WHERE id = ? LIMIT 1").bind(id).first<{id:string}>();
-    if (!current) return json({ ok: false, error: "SUBSCRIPTION_NOT_FOUND" }, 404);
-    const sets: string[] = [];
-    const values: unknown[] = [];
-    if (hasQuota) { sets.push("quota_bytes = ?"); values.push(quotaBytes); }
-    if (expiresAt) { sets.push("expires_at = ?", "unlimited_expiry = ?"); values.push(expiresAt, expiresAt.startsWith("9999") ? 1 : 0); }
-    sets.push("updated_at = ?"); values.push(new Date().toISOString()); values.push(id);
-    await env.DB!.prepare("UPDATE subscriptions SET " + sets.join(", ") + " WHERE id = ?").bind(...values).run();
-    await env.DB!.prepare("INSERT INTO audit_events (id, event_type, subject_id, detail_json) VALUES (?, 'subscription.admin_update', ?, ?)").bind(crypto.randomUUID(), id, JSON.stringify({ quota_changed: hasQuota, expiry_changed: Boolean(expiresAt) })).run();
-    return json({ ok: true, id, quota_bytes: hasQuota ? quotaBytes : undefined, expires_at: expiresAt || undefined });
-  } catch (error) {
-    console.error("ZERYNX_ADMIN_SUBSCRIPTION_UPDATE_FAILURE", error instanceof Error ? error.message : String(error));
-    return json({ ok: false, error: "ADMIN_SUBSCRIPTION_UPDATE_FAILED" }, 503);
-  }
-}
 async function adminEvents(request: Request, env: Env): Promise<Response> {
   if (!authorized(request, env.ADMIN_API_TOKEN)) return json({ ok: false, error: "UNAUTHORIZED" }, 401);
   const db = dbUnavailable(env); if (db) return db;
@@ -476,7 +443,8 @@ async function createSubscription(request: Request, env: Env, publicRequest = fa
   const token=crypto.randomUUID().replaceAll("-","")+crypto.randomUUID().replaceAll("-","");
   const clientUuid=crypto.randomUUID(),tokenHash=await sha256(token),uuidHash=await sha256(clientUuid.toLowerCase());
   const host=new URL(request.url).hostname,tag=({DE:"Germany",GB:"UK",US:"USA",TR:"Türkiye"} as const)[serverCode as "DE"|"GB"|"US"|"TR"];
-  const configUris=TRANSPORT_PROFILES.map((profile)=>"vless://"+clientUuid+"@"+host+":443?encryption=none&security=tls&sni="+encodeURIComponent(host)+"&type=ws&host="+encodeURIComponent(host)+"&path="+encodeURIComponent("/api/v1/connect?profile="+profile.id)+"#ZERYNX-"+tag+"-"+profile.label.replace(/[^A-Za-z0-9]+/g,"-"));
+  const generatedConfigs=buildTransportConfigs(clientUuid,host,TRANSPORT_PROFILES,443);
+  const configUris=generatedConfigs.map((item)=>item.uri);
   // country_code is a legacy column constrained by the original schema to DE/GB.
   // server_code is the authoritative field for all four current plans.
   const countryCode=serverCode==="DE"?"DE":"GB",planCode=plan.quotaGb+"GB";
@@ -490,7 +458,7 @@ async function createSubscription(request: Request, env: Env, publicRequest = fa
     await env.DB!.batch(statements);
     const feedUrl="https://zerynx-vless-prod.pite-harry.workers.dev/api/v1/subscriptions/"+token+"/feed";
     const dashboardUrl="https://zerynxit.github.io/subscription.html?token="+token;
-    return json({ok:true,subscription:{id,server_code:serverCode,plan_code:planCode,plan_name:"ZERYNX "+tag+" "+(vipUnlimited?"Unlimited":planCode),quota_bytes:quotaBytes,unlimited_expiry:unlimitedExpiry,validity_days:unlimitedExpiry?null:7,expires_at:unlimitedExpiry?null:expiresAt},subscription_url:dashboardUrl,dashboard_url:dashboardUrl,subscription_feed_url:feedUrl,config_uri:configUris[0],config_count:configUris.length,transport_profiles:TRANSPORT_PROFILES.map(({id,label})=>({id,label})),token},201);
+    return json({ok:true,subscription:{id,server_code:serverCode,plan_code:planCode,plan_name:"ZERYNX "+tag+" "+(vipUnlimited?"Unlimited":planCode),quota_bytes:quotaBytes,unlimited_expiry:unlimitedExpiry,validity_days:unlimitedExpiry?null:7,expires_at:unlimitedExpiry?null:expiresAt},subscription_url:dashboardUrl,dashboard_url:dashboardUrl,subscription_feed_url:feedUrl,config_uri:configUris[0],config_count:configUris.length,config_quality:{validated:true,protocol:"VLESS",transport:"WebSocket + TLS",profiles:generatedConfigs.map(({profile_id,display_name})=>({id:profile_id,name:display_name}))},transport_profiles:TRANSPORT_PROFILES.map(({id,label})=>({id,label})),token},201);
   }catch(error){
     if(publicRequest){
       try{await env.DB!.prepare("DELETE FROM ip_issue_limits WHERE owner_ip_hash=? AND subscription_id=?").bind(ownerIpHash,id).run();}
@@ -688,7 +656,7 @@ async function handle(request: Request, env: Env): Promise<Response> {
     return new Response(null, { status: 204, headers: corsHeaders(request, env) });
   }
   if (path === "/" && request.method === "GET") {
-    return json({ ok: true, app: "ZERYNX Config Engine", version: "0.3.0", status: "worker-online" });
+    return json({ ok: true, app: "ZERYNX Config Engine", version: "0.4.0", status: "worker-online" });
   }
   if (path === "/api/v1/health" && request.method === "GET") return health(env);
   if (path === "/api/v1/radar" && request.method === "GET") return radar(env);
@@ -696,8 +664,6 @@ async function handle(request: Request, env: Env): Promise<Response> {
   if (path === "/api/v1/admin/subscriptions" && request.method === "GET") return adminSubscriptions(request, env);
   if (path === "/api/v1/admin/nodes" && request.method === "GET") return adminNodes(request, env);
   if (path === "/api/v1/admin/events" && request.method === "GET") return adminEvents(request, env);
-  const updateMatch = path.match(/^\/api\/v1\/admin\/subscriptions\/([A-Za-z0-9_-]+)$/);
-  if (updateMatch && request.method === "PATCH") return updateAdminSubscription(request, env, updateMatch[1]);
   const revokeMatch = path.match(/^\/api\/v1\/admin\/subscriptions\/([A-Za-z0-9_-]+)\/revoke$/);
   if (revokeMatch && request.method === "POST") return revokeAdminSubscription(request, env, revokeMatch[1]);
   if (path === "/api/v1/capacity" && request.method === "GET") return capacity(env);
@@ -720,10 +686,20 @@ async function handle(request: Request, env: Env): Promise<Response> {
 }
 
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     try {
       const url = new URL(request.url);
       const normalizedPath = url.pathname.replace(/\/+$/, "") || "/";
+      if ((normalizedPath === "/panel" || normalizedPath === "/panel/") && request.method === "GET") {
+        return new Response(EMBEDDED_PANEL_HTML, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "x-content-type-options": "nosniff", "referrer-policy": "no-referrer", "x-frame-options": "DENY", "content-security-policy": "default-src 'self'; script-src 'self' 'unsafe-inline' https://cdnjs.cloudflare.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'" } });
+      }
+      if (normalizedPath === "/panel/assets/logo.svg" && request.method === "GET") {
+        return new Response(EMBEDDED_PANEL_LOGO, { headers: { "content-type": "image/svg+xml", "cache-control": "public, max-age=86400", "x-content-type-options": "nosniff" } });
+      }
+      if (normalizedPath.startsWith("/panel/api/") || normalizedPath.startsWith("/panel/sub/") ||
+          normalizedPath === "/panel/vless" || normalizedPath.startsWith("/panel/vless/")) {
+        return await embeddedPanelWorker.fetch(request, env, ctx);
+      }
       if (normalizedPath === "/api/v1/connect") {
         const { handleVlessWebSocket } = await import("./vless");
         return await handleVlessWebSocket(request, env);
